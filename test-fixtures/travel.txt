@@ -1,0 +1,8 @@
+IndiGo Airlines
+Tax Invoice
+Date: 24/12/2026
+GSTIN: 27AACCI0023F1Z5
+Flight 6E-2041 Mumbai to Delhi
+Base Fare 4,800.00
+Taxes 699.00
+Grand Total Rs. 5,499.00

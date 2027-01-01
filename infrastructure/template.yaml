@@ -1,0 +1,503 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  LedgerLens Receipt & Invoice Scanner — Cognito Hosted UI auth, API Gateway
+  HTTP API with JWT authorizer, Lambda (Node.js 20 per assignment, parameterised),
+  DynamoDB, private S3 with pre-signed URLs, optional Textract (capped).
+
+Parameters:
+  LambdaRuntime:
+    Type: String
+    Default: nodejs20.x
+    AllowedValues: [nodejs20.x, nodejs22.x]
+    Description: >
+      Assignment specifies Node.js 20. nodejs20.x was deprecated in Apr 2026;
+      if AWS blocks new Node 20 deployments, redeploy with
+      LambdaRuntime=nodejs22.x (all code is Node 22 compatible). One parameter,
+      no code change.
+  OcrMode:
+    Type: String
+    Default: browser
+    AllowedValues: [browser, textract]
+    Description: browser = free Tesseract.js in the frontend (default). textract = optional AnalyzeExpense.
+  TextractMonthlyLimit:
+    Type: Number
+    Default: 90
+    MinValue: 0
+    MaxValue: 90
+    Description: Hard monthly Textract page cap enforced by an atomic DynamoDB counter.
+  ReceiptsBucketName:
+    Type: String
+    Description: Globally unique private S3 bucket name, e.g. ledgerlens-receipts-<yourname>-<random>
+  CognitoDomainPrefix:
+    Type: String
+    Description: Globally unique Cognito Hosted UI domain prefix, e.g. ledgerlens-<yourname>
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: http://localhost:5173
+    Description: Frontend origins allowed by CORS (comma separated, no trailing slash).
+  CallbackUrls:
+    Type: CommaDelimitedList
+    Default: http://localhost:5173/auth/callback
+    Description: Cognito OAuth callback URLs (comma separated).
+  LogoutUrls:
+    Type: CommaDelimitedList
+    Default: http://localhost:5173/login
+    Description: Cognito logout URLs (comma separated).
+  BudgetEmail:
+    Type: String
+    Default: ''
+    Description: Optional email for the zero-spend budget alert. Leave empty to skip.
+
+Conditions:
+  CreateBudget: !Not [!Equals [!Ref BudgetEmail, '']]
+
+Globals:
+  Function:
+    Runtime: !Ref LambdaRuntime
+    CodeUri: ../backend/
+    MemorySize: 128
+    Timeout: 30
+    Environment:
+      Variables:
+        RECEIPTS_TABLE: !Ref ReceiptsTable
+        USAGE_TABLE: !Ref UsageTable
+        RECEIPTS_BUCKET: !Ref ReceiptsBucketName
+        OCR_MODE: !Ref OcrMode
+        TEXTRACT_MONTHLY_LIMIT: !Ref TextractMonthlyLimit
+
+Resources:
+  # ---------- Authentication ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: 'OFF'
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-web'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: !Ref CallbackUrls
+      LogoutURLs: !Ref LogoutUrls
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  # ---------- API ----------
+  LedgerLensApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: !Ref AllowedOrigins
+        AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 600
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+              audience:
+                - !Ref UserPoolClient
+
+  # ---------- Database ----------
+  ReceiptsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-receipts'
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 2
+        WriteCapacityUnits: 2
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: receiptId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: receiptId
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+
+  UsageTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-usage'
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 1
+        WriteCapacityUnits: 1
+      AttributeDefinitions:
+        - AttributeName: month
+          AttributeType: S
+      KeySchema:
+        - AttributeName: month
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+
+  # ---------- Private receipt storage ----------
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ExtractorInvokePermission
+    Properties:
+      BucketName: !Ref ReceiptsBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteReceiptsAfter30Days
+            Status: Enabled
+            Prefix: receipts/
+            ExpirationInDays: 30
+          - Id: AbortIncompleteMultipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: !Ref AllowedOrigins
+            AllowedMethods: [PUT, GET]
+            AllowedHeaders: ['*']
+            MaxAge: 600
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ExtractorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: receipts/
+
+  ExtractorInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ExtractorFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${ReceiptsBucketName}'
+
+  # ---------- Lambda functions (128 MB, least-privilege IAM) ----------
+  UploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-upload-url'
+      Handler: handlers/uploadUrl.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub 'arn:aws:s3:::${ReceiptsBucketName}/*'
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: POST
+            Path: /receipts/upload-url
+  UploadUrlLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-upload-url'
+      RetentionInDays: 7
+  OcrTextFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-ocr-text'
+      Handler: handlers/ocrText.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: POST
+            Path: /receipts/{receiptId}/ocr-text
+  OcrTextLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-ocr-text'
+      RetentionInDays: 7
+  ListReceiptsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-list-receipts'
+      Handler: handlers/listReceipts.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: GET
+            Path: /receipts
+  ListReceiptsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-list-receipts'
+      RetentionInDays: 7
+  GetReceiptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-get-receipt'
+      Handler: handlers/getReceipt.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [s3:GetObject]
+              Resource: !Sub 'arn:aws:s3:::${ReceiptsBucketName}/*'
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: GET
+            Path: /receipts/{receiptId}
+  GetReceiptLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-get-receipt'
+      RetentionInDays: 7
+  UpdateReceiptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-update-receipt'
+      Handler: handlers/updateReceipt.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: PUT
+            Path: /receipts/{receiptId}
+  UpdateReceiptLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-update-receipt'
+      RetentionInDays: 7
+  DeleteReceiptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-delete-receipt'
+      Handler: handlers/deleteReceipt.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:DeleteItem]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [s3:DeleteObject]
+              Resource: !Sub 'arn:aws:s3:::${ReceiptsBucketName}/*'
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: DELETE
+            Path: /receipts/{receiptId}
+  DeleteReceiptLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-delete-receipt'
+      RetentionInDays: 7
+  MonthlyReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-monthly-report'
+      Handler: handlers/monthlyReport.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: GET
+            Path: /reports/monthly
+  MonthlyReportLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-monthly-report'
+      RetentionInDays: 7
+  ExportReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-export-report'
+      Handler: handlers/exportReport.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LedgerLensApi
+            Method: GET
+            Path: /reports/export
+  ExportReportLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-export-report'
+      RetentionInDays: 7
+  ExtractorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-extractor'
+      Handler: handlers/extractor.handler
+      Timeout: 120
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt UsageTable.Arn
+        - Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:DeleteObject]
+              Resource: !Sub 'arn:aws:s3:::${ReceiptsBucketName}/*'
+        - Statement:
+            - Effect: Allow
+              Action: [textract:AnalyzeExpense]
+              Resource: '*'  # Textract has no resource-level permissions
+  ExtractorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-extractor'
+      RetentionInDays: 7
+
+  # ---------- Zero-spend budget alert (alerts only, NOT a hard cap) ----------
+  ZeroSpendBudget:
+    Type: AWS::Budgets::Budget
+    Condition: CreateBudget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-zero-spend'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 0.01
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway base URL -> VITE_API_BASE_URL
+    Value: !Sub 'https://${LedgerLensApi}.execute-api.${AWS::Region}.amazonaws.com'
+  CognitoDomain:
+    Description: Hosted UI domain -> VITE_COGNITO_DOMAIN
+    Value: !Sub 'https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
+  CognitoClientId:
+    Description: Public app client id -> VITE_COGNITO_CLIENT_ID
+    Value: !Ref UserPoolClient
+  UserPoolId:
+    Value: !Ref UserPool
+  ReceiptsBucket:
+    Value: !Ref ReceiptsBucketName
+  ReceiptsTable:
+    Value: !Ref ReceiptsTable

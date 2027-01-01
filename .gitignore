@@ -1,0 +1,21 @@
+# Dependencies & build output
+node_modules/
+dist/
+.aws-sam/
+
+# Secrets & local config — never commit real values
+.env
+.env.*
+!.env.example
+*.pem
+credentials*
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Local test artifacts
+coverage/
+playwright-report/
+test-results/

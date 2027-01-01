@@ -1,0 +1,7 @@
+JetBrains s.r.o.
+Invoice
+Invoice Date: 2026-12-20
+GSTIN: 27AAACI1234F1Z1
+IntelliJ IDEA Subscription
+Subtotal 8,999.00
+Total Amount INR 8,999.00

@@ -1,0 +1,12 @@
+THE URBAN CAFE
+TAX INVOICE
+Shop No. 4, Linking Road, Bandra (W), Mumbai - 400050
+Invoice No: UC/INV/241226/0785
+Date: 24 Dec 2026
+GSTIN: 27ABCDE1234F1Z5
+Cold Coffee 2 300.00
+Veg Sandwich 2 400.00
+Subtotal 700.00
+GST (5%) 35.00
+Total 735.00
+Thank you!

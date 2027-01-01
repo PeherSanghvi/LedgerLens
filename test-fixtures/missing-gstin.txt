@@ -1,0 +1,5 @@
+Local Bakery
+Date: 02.01.2027
+Bread 60.00
+Cake 450.00
+Total 510.00
